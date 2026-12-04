@@ -66,8 +66,9 @@ static void tb_parser_free(int *p) {*p=0;}
 static void on_packet(uint8_t type,const uint8_t *payload,size_t len,void *ud) {(void)type;(void)payload;(void)len;(void)ud;}
 static void tb_parser_init(int *p,void (*cb)(uint8_t,const uint8_t *,size_t,void *),void *ud) {(void)cb;(void)ud;*p=1;}
 static void tb_dec_reset(void *d) {(void)d;}
+static void drop_pending_frame(struct app *a) {(void)a;}
 static int close(int fd) {assert(fd==7);++closed;return 0;}
-static void tb_disp_render_nv12(void *d,const uint8_t *y,int ys,const uint8_t *uv,int us,int w,int h) {(void)d;(void)y;(void)ys;(void)uv;(void)us;assert(w>0&&h>0);}
+static int tb_disp_render_nv12(void *d,const uint8_t *y,int ys,const uint8_t *uv,int us,int w,int h) {(void)d;(void)y;(void)ys;(void)uv;(void)us;assert(w>0&&h>0);return render_result;}
 static int tb_disp_render_dpcm(void *d,const uint8_t *p,size_t n) {
     (void)d;struct tb_dpcm_info info;
     return render_result ? render_result : tb_dpcm_parse(p,n,&info);
@@ -76,7 +77,7 @@ static int tb_disp_render_dpcm(void *d,const uint8_t *p,size_t n) {
 names = ["tb_copy_i18n", "tb_format_i18n", "tb_set_receiver_mode_requested"]
 names += ["tb_refresh_stream_mode", "tb_record_stream_dimensions", "tb_reset_stream_mode", "tb_read_le32"]
 names += ["tb_refresh_idle_localized_strings", "tb_receiver_apply_language_preference", "extract_json_string_field", "extract_json_int_field",
-          "on_frame", "handle_raw_frame", "handle_raw_dpcm", "close_client"]
+          "present_nv12_frame", "on_frame", "handle_raw_frame", "handle_raw_dpcm", "close_client"]
 body = "".join(function(n, optional=n in {"tb_refresh_stream_mode", "tb_record_stream_dimensions",
                                         "tb_reset_stream_mode", "tb_read_le32"}) for n in names)
 # Run the actual handshake/language switch arms without linking unrelated input

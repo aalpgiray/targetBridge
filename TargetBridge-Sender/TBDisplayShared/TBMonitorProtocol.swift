@@ -48,6 +48,7 @@ struct TBMonitorDisplayProfile: Codable {
     var captureWidth: Int
     var captureHeight: Int
     var supportsHEVCDecode: Bool?
+    var supportsHEVCSoftwareDecode: Bool?
     var supportsRawNV12: Bool?
     /// Receiver has a working Metal decode path for TBD2. Absent on older
     /// receivers, which therefore keep receiving NV12 -- the gate is deliberately

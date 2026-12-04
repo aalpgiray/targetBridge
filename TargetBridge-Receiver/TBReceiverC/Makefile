@@ -16,7 +16,7 @@
 
 CC       ?= clang
 PKG      ?= pkgconf
-APP_VERSION ?= 3.6.0
+APP_VERSION ?= 3.6.1-rc.2
 APP_BUILD   ?= dev
 
 MACOSX_DEPLOYMENT_TARGET ?= 11.0
@@ -52,7 +52,7 @@ $(BIN): $(OBJ)
 	$(CC) $(CFLAGS) -fobjc-arc -c -o $@ $<
 
 clean:
-	rm -f $(OBJ) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_DPCM_BIN) test_dpcm_gpu test_dpcm_metal test_hevc_startup test_monitor_shield
+	rm -f $(OBJ) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_DPCM_BIN) test_dpcm_gpu test_dpcm_metal test_hevc_startup test_monitor_shield test_status_layout test_parser_yield
 
 # Unit tests for the packet parser. net.c is pure POSIX, so this needs no
 # ffmpeg/SDL/pkgconf — it runs anywhere, including CI, with no hardware.
@@ -82,11 +82,21 @@ $(TEST_RECEIVER_PROFILE_BIN): tests/test_receiver_profile.c src/receiver_profile
 $(TEST_DPCM_BIN): tests/test_dpcm.c ../../TargetBridge-Shared/codec/tb_dpcm.c ../../TargetBridge-Shared/codec/tb_dpcm.h
 	$(CC) $(TEST_CFLAGS) -I../../TargetBridge-Shared/codec tests/test_dpcm.c ../../TargetBridge-Shared/codec/tb_dpcm.c -o $@
 
-test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) $(TEST_DPCM_BIN)
+test_status_layout: tests/test_status_layout.c src/status_layout.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_status_layout.c -o $@
+
+src/display.o: src/status_layout.h
+
+test_parser_yield: tests/test_parser_yield.c src/net.c src/net.h src/proto.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_parser_yield.c src/net.c $(TEST_LDFLAGS) -o $@
+
+test: $(TEST_DPCM_BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_status_layout test_parser_yield
 	./$(TEST_BIN)
 	./$(TEST_INPUT_QUEUE_BIN)
 	./$(TEST_IDLE_WATCHDOG_BIN)
 	./$(TEST_RECEIVER_PROFILE_BIN)
+	./test_status_layout
+	./test_parser_yield
 	./$(TEST_DPCM_BIN)
 
 # Optional: a Metal device is required, but all input pixels are synthetic.

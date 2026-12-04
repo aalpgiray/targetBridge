@@ -45,7 +45,7 @@ struct tb_display {
     int cursor_visible, cursor_type, cursor_large;
     uint32_t last_video_frame_time;
 };
-static int ready, supports, init_rc, render_rc, updates_rc, valid_blob;
+static int ready, supports, init_rc, render_rc, updates_rc, texture_rc, valid_blob;
 static int destroyed_window, last_cursor_type, last_cursor_large;
 static void SDL_DestroyTexture(void *p) { (void)p; }
 static void SDL_DestroyRenderer(void *p) { (void)p; assert(!ready); }
@@ -66,14 +66,14 @@ static int tb_metal_plane_render_dpcm(const uint8_t *blob, size_t len) { (void)b
 static void tb_metal_plane_set_cursor(int x,int y,int sw,int sh,int v,int t,int large) { (void)x;(void)y;(void)sw;(void)sh;(void)v;last_cursor_type=t;last_cursor_large=large; }
 static void tb_metal_plane_flush_cursor(void) { ++flushes; }
 static void tb_disp_refresh_window_mode(struct tb_display *d) { (void)d; }
-static int tb_disp_ensure_texture(struct tb_display *d,int w,int h) { (void)d;(void)w;(void)h;return 0; }
+static int tb_disp_ensure_texture(struct tb_display *d,int w,int h) { (void)d;(void)w;(void)h;return texture_rc; }
 static int SDL_UpdateNVTexture(void *tex,void *rect,const uint8_t *y,int ys,const uint8_t *uv,int us) { (void)tex;(void)rect;(void)y;(void)ys;(void)uv;(void)us;return updates_rc; }
 static const char *SDL_GetError(void) { return "injected failure"; }
 static uint32_t SDL_GetTicks(void) { return 100; }
 static void tb_disp_render_current(struct tb_display *d) { (void)d; assert(!ready); ++draws; }
 static void reset(void) {
     valid_blob = 1;
-    ready = supports = init_rc = render_rc = updates_rc = destroyed_window = 0;
+    ready = supports = init_rc = render_rc = updates_rc = texture_rc = destroyed_window = 0;
     init_calls = shutdown_calls = shown = draws = renders = flushes = 0;
 }
 '''
@@ -120,7 +120,14 @@ int main(void) {
     render_rc = -1;
     assert(tb_disp_render_dpcm(&d,frame,sizeof frame) == -1);
     assert(ready && shown && shutdown_calls == 0);
-    tb_disp_render_nv12(&d,frame,2,frame,2,2,2);
+    texture_rc = -1;
+    assert(tb_disp_render_nv12(&d,frame,2,frame,2,2,2) == -1);
+    assert(ready && shown && draws == 0);
+    texture_rc = 0; updates_rc = -1;
+    assert(tb_disp_render_nv12(&d,frame,2,frame,2,2,2) == -1);
+    assert(ready && shown && draws == 0);
+    updates_rc = 0;
+    assert(tb_disp_render_nv12(&d,frame,2,frame,2,2,2) == 0);
     assert(!ready && !shown && draws == 1);
 
     reset(); ready = shown = 1; d.is_connected = 1;
