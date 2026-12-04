@@ -42,8 +42,9 @@ int                tb_disp_window_on_active_space(struct tb_display *d);
 /* Resize/recreate texture when frame dimensions change. */
 int  tb_disp_ensure_texture(struct tb_display *d, int w, int h);
 
-/* Upload NV12 planes + render. Called once per decoded frame. */
-void tb_disp_render_nv12(struct tb_display *d,
+/* Upload NV12 planes + render. Returns 0 on success, -1 if texture setup or
+ * upload fails, so a failed replacement cannot discard a pending frame. */
+int tb_disp_render_nv12(struct tb_display *d,
                          const uint8_t *y, int y_stride,
                          const uint8_t *uv, int uv_stride,
                          int w, int h);

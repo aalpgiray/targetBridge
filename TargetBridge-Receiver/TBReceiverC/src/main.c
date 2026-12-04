@@ -30,6 +30,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreAudio/CoreAudio.h>
+#include <CoreVideo/CoreVideo.h>
 
 /* kAudioObjectPropertyElementMain is the macOS 12+ SDK spelling; older SDKs
  * only define kAudioObjectPropertyElementMaster (both are numerically 0). */
@@ -76,6 +77,17 @@ struct app {
     struct tb_display *disp;
     struct tb_decoder *dec;
     struct tb_parser   parser;
+
+    /* Newest decoded VideoToolbox frame not yet presented (retained).
+     * Every frame is decoded so the reference chain stays intact, but only
+     * the newest is uploaded and presented. When the receiver falls behind
+     * (a keyframe burst, a slow present) it skips stale frames and catches
+     * up instead of rendering a backlog one 5K upload at a time. */
+    CVPixelBufferRef pending_pixbuf;
+    uint64_t decoded_frames;
+    uint64_t skipped_frames;
+    uint64_t last_fps_decoded;
+    uint64_t last_fps_skipped;
 
     int      server_fd;
     int      client_fd;
@@ -718,6 +730,7 @@ static void bonjour_update(struct app *a, uint16_t port) {
     TXTRecordSetValue(&txt, "panel", (uint8_t)strlen(a->panel_text), a->panel_text);
     TXTRecordSetValue(&txt, "version", (uint8_t)strlen(TB_RECEIVER_VERSION), TB_RECEIVER_VERSION);
     TXTRecordSetValue(&txt, "supportsHEVCDecode", 1, tb_dec_supports_hevc_hwdecode() ? "1" : "0");
+    TXTRecordSetValue(&txt, "supportsHEVCSoftwareDecode", 1, tb_dec_supports_hevc_softwaredecode() ? "1" : "0");
     TXTRecordSetValue(&txt, "supportsRawNV12", 1, "1");
 
     struct tb_display_info info;
@@ -1056,16 +1069,69 @@ static void tb_video_diagnostics_finish(struct app *a) {
 
 /* ---- Callbacks: decoder → display ------------------------------------ */
 
+static void drop_pending_frame(struct app *a) {
+    if (a->pending_pixbuf) {
+        CVPixelBufferRelease(a->pending_pixbuf);
+        a->pending_pixbuf = NULL;
+    }
+}
+
+static void present_nv12_frame(const uint8_t *y, int y_stride,
+                     const uint8_t *uv, int uv_stride,
+                     int w, int h, void *ud) {
+    struct app *a = (struct app *)ud;
+    if (tb_disp_render_nv12(a->disp, y, y_stride, uv, uv_stride, w, h) != 0) return;
+    drop_pending_frame(a);
+    a->have_video_frame = 1;
+    tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
+    tb_record_stream_dimensions(a, (int)w, (int)h);
+    a->frames++;
+}
+
 static void on_frame(const uint8_t *y, int y_stride,
                      const uint8_t *uv, int uv_stride,
                      int w, int h, void *ud) {
     struct app *a = (struct app *)ud;
     tb_video_diagnostics_decoded(a, w, h, y_stride, uv_stride);
-    a->have_video_frame = 1;
-    tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
-    tb_record_stream_dimensions(a, (int)w, (int)h);
-    tb_disp_render_nv12(a->disp, y, y_stride, uv, uv_stride, w, h);
-    a->frames++;
+    present_nv12_frame(y, y_stride, uv, uv_stride, w, h, a);
+}
+
+static void on_pixbuf(void *cv_pixel_buffer, void *ud) {
+    struct app *a = (struct app *)ud;
+    CVPixelBufferRef pb = (CVPixelBufferRef)cv_pixel_buffer;
+    if (!pb) return;
+    tb_video_diagnostics_decoded(a, (int)CVPixelBufferGetWidth(pb),
+                                (int)CVPixelBufferGetHeight(pb),
+                                (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                                (int)CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
+    a->decoded_frames++;
+    CVPixelBufferRetain(pb);
+    if (a->pending_pixbuf) {
+        CVPixelBufferRelease(a->pending_pixbuf);
+        a->skipped_frames++;
+    }
+    a->pending_pixbuf = pb;
+}
+
+/* Upload + present the newest decoded frame, if any. Called once per main
+ * loop iteration, after the socket has been drained. */
+static void present_pending_frame(struct app *a) {
+    CVPixelBufferRef pb = a->pending_pixbuf;
+    if (!pb) return;
+    a->pending_pixbuf = NULL;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == 0) {
+        const uint8_t *y  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        size_t         ys =                  CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        const uint8_t *uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+        size_t         us =                  CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+        int w = (int)CVPixelBufferGetWidth(pb);
+        int h = (int)CVPixelBufferGetHeight(pb);
+        if (y && uv && w > 0 && h > 0) {
+            present_nv12_frame(y, (int)ys, uv, (int)us, w, h, a);
+        }
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    }
+    CVPixelBufferRelease(pb);
 }
 
 /* Raw passthrough: render received NV12 planes directly, bypassing the decoder.
@@ -1091,10 +1157,13 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
     const uint8_t *y  = p + 17;
     const uint8_t *uv = y + y_size;
 
+    if (tb_disp_render_nv12(a->disp, y, (int)ys, uv, (int)us, (int)w, (int)h) != 0) return;
+    /* Do not let an older HEVC surface overwrite this newer transport frame
+     * at the end of the drain pass. Keep it if the replacement fails. */
+    drop_pending_frame(a);
     a->have_video_frame = 1;
     tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
     tb_record_stream_dimensions(a, (int)w, (int)h);
-    tb_disp_render_nv12(a->disp, y, (int)ys, uv, (int)us, (int)w, (int)h);
     a->frames++;
 }
 
@@ -1106,6 +1175,7 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
 static void handle_raw_dpcm(struct app *a, const uint8_t *payload, size_t len) {
     if (!payload || len < TB_DPCM_HEADER) return;
     if (tb_disp_render_dpcm(a->disp, payload, len) != 0) return;
+    drop_pending_frame(a);
     /* Successful rendering has already validated the complete blob. Read only
      * its fixed dimensions here; do not repeat the per-tile validation pass. */
     tb_record_stream_dimensions(a, (int)tb_read_le32(payload + 4),
@@ -1430,24 +1500,43 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
 
 /* ---- Networking helpers ---------------------------------------------- */
 
+/* Yield between packets after this budget. A single synchronous decode may
+ * take longer; never discard encoded frames to meet the deadline. */
+#define TB_DRAIN_BUDGET_MS 8
+
+struct tb_drain_budget {
+    struct app *app;
+    uint64_t deadline_ms;
+};
+
+static int drain_should_yield(void *ud) {
+    struct tb_drain_budget *budget = ud;
+    return budget->app->close_requested || now_ms() >= budget->deadline_ms;
+}
+
 static int drain_socket(struct app *a) {
     uint8_t buf[1024 * 1024];
     int saw_data = 0;
     size_t received = 0;
-    const uint64_t started_ms = now_ms();
-    /* DPCM decode/presentation runs in the parser callback. A continuously
-     * readable high-rate stream must still yield to SDL, input and teardown.
-     * The parser retains any partial packet for the next main-loop pass. */
     const size_t byte_budget = 4 * 1024 * 1024;
-    const uint64_t time_budget_ms = 8;
+    struct tb_drain_budget budget = { a, now_ms() + TB_DRAIN_BUDGET_MS };
+    if (a->close_requested) return 0;
+    size_t buffered = a->parser.len;
+    int parsed = tb_parser_feed_until(&a->parser, NULL, 0, drain_should_yield, &budget);
+    if (parsed < 0) return -1;
+    if (a->parser.len < buffered) saw_data = 1;
+    if (parsed > 0) return saw_data;
     for (;;) {
-        if (a->close_requested || received >= byte_budget ||
-            now_ms() - started_ms >= time_budget_ms) return saw_data;
-        ssize_t n = read(a->client_fd, buf, sizeof(buf));
+        if (received >= byte_budget || drain_should_yield(&budget)) return saw_data;
+        size_t capacity = byte_budget - received;
+        if (capacity > sizeof(buf)) capacity = sizeof(buf);
+        ssize_t n = read(a->client_fd, buf, capacity);
         if (n > 0) {
             saw_data = 1;
             received += (size_t)n;
-            if (tb_parser_feed(&a->parser, buf, (size_t)n) < 0) return -1;
+            parsed = tb_parser_feed_until(&a->parser, buf, (size_t)n, drain_should_yield, &budget);
+            if (parsed < 0) return -1;
+            if (parsed > 0) return saw_data;
         } else if (n == 0) {
             return -1;  /* peer closed */
         } else {
@@ -1998,7 +2087,7 @@ static void send_receiver_info(struct app *a) {
         "{\"receiverName\":\"%s\",\"panelWidth\":%u,\"panelHeight\":%u,"
         "\"modeWidth\":%u,\"modeHeight\":%u,\"refreshRate\":60,"
         "\"hiDPI\":%s,\"captureWidth\":%u,\"captureHeight\":%u,"
-        "\"supportsHEVCDecode\":%s,\"supportsRawNV12\":true,\"supportsDPCM\":%s,\"supportsDPCMAdaptiveColor\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
+        "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"supportsDPCM\":%s,\"supportsDPCMAdaptiveColor\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
         "\"supportsNightShift\":%s,\"supportsTrueTone\":%s}",
         escaped_name,
         profile.panel_w,
@@ -2009,6 +2098,7 @@ static void send_receiver_info(struct app *a) {
         profile.capture_w,
         profile.capture_h,
         tb_dec_supports_hevc_hwdecode() ? "true" : "false",
+        tb_dec_supports_hevc_softwaredecode() ? "true" : "false",
         supports_dpcm,
         supports_dpcm,
         tb_receiver_input_monitoring_trusted() ? "true" : "false",
@@ -2051,6 +2141,7 @@ static void close_client(struct app *a) {
     a->last_clipboard_text[0] = '\0';
     tb_parser_free(&a->parser);
     tb_parser_init(&a->parser, on_packet, a);
+    drop_pending_frame(a);
     tb_dec_reset(a->dec);   /* fresh decoder for next session */
     tb_audio_close_for_idle(a);
     fprintf(stderr, "[main] client disconnected\n");
@@ -2194,6 +2285,7 @@ int main(int argc, char **argv) {
     bonjour_update(&a, TB_PORT);
 
     a.dec = tb_dec_create(on_frame, &a);
+    if (a.dec) tb_dec_set_pixbuf_cb(a.dec, on_pixbuf);
     if (!a.dec) { fprintf(stderr, "tb_dec_create failed\n"); tb_disp_destroy(a.disp); return 1; }
 
     tb_parser_init(&a.parser, on_packet, &a);
@@ -2322,6 +2414,12 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (a.client_fd >= 0) {
+            present_pending_frame(&a);
+        } else {
+            drop_pending_frame(&a);
+        }
+
         if (t - a.last_permissions_poll_ms >= 250) {
             a.last_permissions_poll_ms = t;
             tb_receiver_poll_permissions(&a);
@@ -2416,7 +2514,17 @@ int main(int argc, char **argv) {
             uint64_t df = a.frames - a.last_fps_count;
             a.last_fps_count   = a.frames;
             a.last_fps_tick_ms = t;
-            if (df > 0) fprintf(stderr, "[main] %llu fps\n", (unsigned long long)df);
+            uint64_t dd = a.decoded_frames - a.last_fps_decoded;
+            uint64_t ds = a.skipped_frames - a.last_fps_skipped;
+            a.last_fps_decoded = a.decoded_frames;
+            a.last_fps_skipped = a.skipped_frames;
+            if (ds > 0) {
+                fprintf(stderr, "[main] %llu fps (decoded %llu, skipped %llu stale)\n",
+                        (unsigned long long)df, (unsigned long long)dd,
+                        (unsigned long long)ds);
+            } else if (df > 0) {
+                fprintf(stderr, "[main] %llu fps\n", (unsigned long long)df);
+            }
         }
 
         /* Yield when idle or when a nonblocking active socket had no data,
@@ -2431,6 +2539,7 @@ int main(int argc, char **argv) {
     if (a.server_fd >= 0) close(a.server_fd);
     bonjour_deinit(&a);
     tb_parser_free(&a.parser);
+    drop_pending_frame(&a);
     tb_dec_destroy(a.dec);
     tb_audio_close_for_idle(&a);
     tb_disp_destroy(a.disp);

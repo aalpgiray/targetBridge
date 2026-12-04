@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--source", type=Path, default=source_dir / "main.c")
 args = parser.parse_args()
 source = args.source.read_text()
-start = source.index("static int drain_socket(")
+start = source.index("#define TB_DRAIN_BUDGET_MS")
 end = source.index("\nstatic void write_be32", start)
 function = source[start:end]
 
@@ -108,7 +108,13 @@ int main(void) {
 
     reset(&a); continuous = expensive = 1;
     assert(drain_socket(&a) == 1);
-    assert(reads == 1);  /* A costly callback still yields before another read. */
+    assert(reads == 1 && packets == 1);  /* Yield inside a buffered batch. */
+    const size_t buffered_after_first = a.parser.len;
+    assert(buffered_after_first > 0);
+    for (size_t i = 2; i <= 5; ++i) {
+        assert(drain_socket(&a) == 1 && packets == i && reads == 1);
+        assert(a.parser.len == buffered_after_first - (i - 1) * 4096);
+    }
 
     reset(&a); set_packet(TB_PKT_RAW_DPCM, 5 * 1024 * 1024);
     assert(drain_socket(&a) == 1);
@@ -120,6 +126,13 @@ int main(void) {
     assert(drain_socket(&a) == 1);
     assert(a.close_requested && reads == 1);
     assert(drain_socket(&a) == 0 && reads == 1);
+
+    reset(&a); set_packet(TB_PKT_TEARDOWN, 0);
+    input = realloc(input, 10); assert(input); input_size = 10;
+    memcpy(input + 5, input, 5); input[9] = TB_PKT_HEARTBEAT;
+    assert(drain_socket(&a) == 1 && a.close_requested && packets == 1);
+    assert(a.parser.len == 5 && reads == 1);
+    assert(drain_socket(&a) == 0 && packets == 1 && reads == 1);
 
     reset(&a);
     assert(drain_socket(&a) == 0 && reads == 1);
